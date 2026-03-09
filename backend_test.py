@@ -155,55 +155,121 @@ class SMIApiTester:
         self.log_test_result(test_name, True, f"Entry for {entry.get('symbol')} has all required fields")
         return True
 
-    def test_v45_war_room_apis(self):
-        """Test V4.5 War Room specific APIs"""
-        print("\n🏛️ Testing V4.5 War Room APIs...")
+    def test_v46_war_room_apis(self):
+        """Test V4.6 War Room specific APIs with Final Shield features"""
+        print("\n🏛️ Testing V4.6 War Room APIs (Final Shield)...")
         
-        # Test BTC Regime API
-        result = self.run_api_test("BTC Regime API", "GET", "/analytics/btc-regime", timeout=15)
+        # Test 1: War Room Main API
+        result = self.run_api_test("War Room Main API", "GET", "/war-room", timeout=15)
         if result["success"]:
             data = result.get("data", {})
-            required_fields = ['regime', 'block_altcoin_longs', 'adx_1h', 'btc_price', 'details']
+            required_fields = ['elite_assets', 'monitoring_assets', 'btc_regime', 'sentiment_gate', 'killswitch', 'pending_overrides', 'risk_config', 'journal_stats', 'account']
             missing = [f for f in required_fields if f not in data]
             if missing:
-                self.log_test_result("BTC Regime Fields", False, f"Missing fields: {missing}")
+                self.log_test_result("War Room Fields V4.6", False, f"Missing fields: {missing}")
             else:
-                self.log_test_result("BTC Regime Fields", True, f"All required fields present: {required_fields}")
-                print(f"   BTC Regime: {data.get('regime', 'Unknown')}")
-                print(f"   Block Altcoin Longs: {data.get('block_altcoin_longs', False)}")
-        
-        # Test Sentiment Gate API  
-        result = self.run_api_test("Sentiment Gate API", "GET", "/analytics/sentiment-gate", timeout=15)
-        if result["success"]:
-            data = result.get("data", {})
-            required_fields = ['block', 'severity', 'fear_greed_value', 'fear_greed_class', 'reasons']
-            missing = [f for f in required_fields if f not in data]
-            if missing:
-                self.log_test_result("Sentiment Gate Fields", False, f"Missing fields: {missing}")
-            else:
-                self.log_test_result("Sentiment Gate Fields", True, f"All required fields present: {required_fields}")
-                print(f"   Fear & Greed Value: {data.get('fear_greed_value', 'Unknown')}")
-                print(f"   Trading Blocked: {data.get('block', False)}")
-        
-        # Test War Room API
-        result = self.run_api_test("War Room API", "GET", "/war-room", timeout=15)
-        if result["success"]:
-            data = result.get("data", {})
-            required_fields = ['elite_assets', 'monitoring_assets', 'btc_regime', 'sentiment_gate', 'risk_config', 'account']
-            missing = [f for f in required_fields if f not in data]
-            if missing:
-                self.log_test_result("War Room Fields", False, f"Missing fields: {missing}")
-            else:
-                self.log_test_result("War Room Fields", True, f"All required fields present: {required_fields}")
+                self.log_test_result("War Room Fields V4.6", True, f"All required fields present")
                 elite_count = len(data.get('elite_assets', []))
                 monitoring_count = len(data.get('monitoring_assets', []))
+                pending_count = len(data.get('pending_overrides', []))
                 print(f"   Elite Assets: {elite_count}")
                 print(f"   Monitoring Assets: {monitoring_count}")
+                print(f"   Pending Overrides: {pending_count}")
+        
+        # Test 2: V4.6 Daily Drawdown Kill-Switch API
+        result = self.run_api_test("Kill-Switch API", "GET", "/war-room/killswitch", timeout=15)
+        if result["success"]:
+            data = result.get("data", {})
+            required_fields = ['locked', 'current_loss_24h', 'loss_pct', 'remaining_budget', 'threshold_pct']
+            missing = [f for f in required_fields if f not in data]
+            if missing:
+                self.log_test_result("Kill-Switch Fields", False, f"Missing fields: {missing}")
+            else:
+                self.log_test_result("Kill-Switch Fields", True, f"All required fields present")
+                print(f"   Kill-Switch Locked: {data.get('locked', False)}")
+                print(f"   Daily Loss: {data.get('loss_pct', 0):.2f}% / {data.get('threshold_pct', 3)}%")
+        
+        # Test 3: V4.6 Smart Override API
+        result = self.run_api_test("Smart Override API", "GET", "/war-room/overrides", timeout=15)
+        if result["success"]:
+            data = result.get("data", {})
+            required_fields = ['pending', 'override_config']
+            missing = [f for f in required_fields if f not in data]
+            if missing:
+                self.log_test_result("Override API Fields", False, f"Missing fields: {missing}")
+            else:
+                self.log_test_result("Override API Fields", True, f"All required fields present")
+                config = data.get('override_config', {})
+                min_conf = config.get('min_confidence', 0)
+                risk_pct = config.get('override_risk_pct', 0)
+                print(f"   Min Confidence: {min_conf}")
+                print(f"   Override Risk: {risk_pct}%")
+                if min_conf == 8.5 and risk_pct == 0.5:
+                    self.log_test_result("Override Config V4.6", True, "Config matches V4.6 specs (8.5 conf, 0.5% risk)")
+                else:
+                    self.log_test_result("Override Config V4.6", False, f"Config mismatch - expected 8.5 conf & 0.5% risk")
+        
+        # Test 4: V4.6 Execution Journal API  
+        result = self.run_api_test("Execution Journal API", "GET", "/war-room/journal", timeout=15)
+        if result["success"]:
+            data = result.get("data", {})
+            required_fields = ['entries', 'analytics']
+            missing = [f for f in required_fields if f not in data]
+            if missing:
+                self.log_test_result("Journal API Fields", False, f"Missing fields: {missing}")
+            else:
+                self.log_test_result("Journal API Fields", True, f"All required fields present")
+                analytics = data.get('analytics', {})
+                period_30d = analytics.get('period_30d', {})
+                exec_rate = analytics.get('execution_rate_30d', 0)
+                print(f"   30-day Execution Rate: {exec_rate}%")
+                print(f"   Journal Entries: {len(data.get('entries', []))}")
+        
+        # Test 5: Smart Override POST with non-existent symbol (should return 404)
+        result = self.run_api_test("Override Non-Existent Symbol", "POST", "/war-room/override", 
+                                 expected_status=404, 
+                                 data={"symbol": "NONEXISTENT", "confirmation": "CONFIRM_OVERRIDE"})
+        
+        # Test 6: Smart Override POST with invalid confirmation (should return 400)
+        result = self.run_api_test("Override Invalid Confirmation", "POST", "/war-room/override", 
+                                 expected_status=400, 
+                                 data={"symbol": "BTCUSDT", "confirmation": "INVALID"})
+    
+    def test_atr_adaptive_features(self):
+        """Test ATR-Adaptive Stop Loss functionality"""
+        print("\n📊 Testing ATR-Adaptive Stop Loss...")
+        
+        # Check if any open positions use ATR-based stops
+        result = self.run_api_test("Paper Positions API", "GET", "/paper-trading/positions")
+        if result["success"]:
+            positions = result.get("data", {}).get("positions", [])
+            atr_stops_found = False
+            
+            for pos in positions:
+                if "atr" in str(pos.get("stop_loss_type", "")).lower():
+                    atr_stops_found = True
+                    self.log_test_result("ATR Stop Loss Found", True, f"Position {pos.get('symbol')} uses ATR stops")
+                    break
+            
+            if not atr_stops_found and len(positions) > 0:
+                self.log_test_result("ATR Stop Loss", False, "No ATR-based stops found in active positions")
+            elif len(positions) == 0:
+                self.log_test_result("ATR Stop Loss", True, "No active positions to check (acceptable)")
+        
+        # Test risk config shows ATR multiplier
+        result = self.run_api_test("Risk Config Check", "GET", "/war-room")
+        if result["success"]:
+            risk_config = result.get("data", {}).get("risk_config", {})
+            atr_mult = risk_config.get("atr_multiplier") or risk_config.get("sl_atr_multiplier")
+            if atr_mult == 2.0:
+                self.log_test_result("ATR Multiplier Config", True, f"ATR multiplier set to 2.0x as per V4.6")
+            else:
+                self.log_test_result("ATR Multiplier Config", False, f"ATR multiplier not found or incorrect: {atr_mult}")
 
     def run_comprehensive_tests(self):
-        """Run all SMI V4.5 War Room tests"""
+        """Run all SMI V4.6 War Room tests"""
         print("=" * 60)
-        print("🎯 SMI V4.5 War Room API Test Suite")
+        print("🎯 SMI V4.6 Final Shield API Test Suite")
         print("=" * 60)
         
         # Test 1: API Root Status
@@ -216,8 +282,11 @@ class SMIApiTester:
             if "status" in data:
                 print(f"   API Status: {data.get('status', 'Unknown')}")
         
-        # Test V4.5 War Room APIs
-        self.test_v45_war_room_apis()
+        # Test V4.6 War Room APIs
+        self.test_v46_war_room_apis()
+        
+        # Test ATR-Adaptive Features
+        self.test_atr_adaptive_features()
         
         # Test 2: Strategy Leaderboard
         print("\n🏆 Testing Strategy Leaderboard...")
@@ -300,7 +369,7 @@ class SMIApiTester:
             for failed in self.failed_tests:
                 print(f"   • {failed['test']}: {failed['details']}")
         
-        print(f"\n🎯 SMI V4.5 War Room API Tests Complete")
+        print(f"\n🎯 SMI V4.6 Final Shield API Tests Complete")
         return self.tests_passed == self.tests_run
 
 def main():

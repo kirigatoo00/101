@@ -111,14 +111,17 @@ class StatusCheckCreate(BaseModel):
 
 # ==================== RISK MANAGEMENT CONFIG ====================
 RISK_CONFIG = {
-    "max_risk_per_trade": 0.01,      # V4.5: 1% risk per trade (institutional standard for Paper Trade trial)
-    "max_daily_loss": 0.05,           # 5% of balance
+    "max_risk_per_trade": 0.01,      # V4.5: 1% risk per trade (institutional standard)
+    "override_risk_per_trade": 0.005, # V4.6: 0.5% risk for Smart Gate Override trades
+    "max_daily_loss": 0.03,           # V4.6: 3% daily drawdown kill-switch
     "max_portfolio_drawdown": 0.15,   # 15% max drawdown
     "max_open_trades": 3,             # Max concurrent trades
     "default_balance": 1000,           # Small-account base: $1,000 USDT
     "min_confidence_to_trade": 6.0,   # Minimum confidence score (out of 10)
+    "override_min_confidence": 8.5,   # V4.6: Minimum confidence for Smart Override
     "slippage_min": 0.0002,           # 0.02% min slippage
     "slippage_max": 0.001,            # 0.1% max slippage
+    "daily_lockout_hours": 24,        # V4.6: Hours to lock trading after daily loss limit
 }
 
 # ==================== ADVANCED RISK CONFIG ====================
@@ -2197,6 +2200,200 @@ def calculate_smart_position_size(
     }
 
 
+# ==================== V4.6: DAILY DRAWDOWN KILL-SWITCH ====================
+
+_daily_lockout = {"locked": False, "locked_at": None, "unlock_at": None, "trigger_loss": 0, "trigger_pct": 0}
+
+
+async def check_daily_drawdown_killswitch() -> Dict:
+    """V4.6: Check if daily realized loss exceeds 3% of equity.
+    If yes, LOCK all trading for 24 hours."""
+    global _daily_lockout
+    now = datetime.now(timezone.utc)
+    
+    # Check if currently locked
+    if _daily_lockout["locked"] and _daily_lockout["unlock_at"]:
+        unlock = datetime.fromisoformat(_daily_lockout["unlock_at"])
+        if now < unlock:
+            remaining = (unlock - now).total_seconds() / 3600
+            return {
+                "locked": True,
+                "reason": f"Daily drawdown kill-switch active. Unlock in {remaining:.1f}h",
+                "trigger_loss": _daily_lockout["trigger_loss"],
+                "trigger_pct": _daily_lockout["trigger_pct"],
+                "unlock_at": _daily_lockout["unlock_at"],
+            }
+        else:
+            _daily_lockout = {"locked": False, "locked_at": None, "unlock_at": None, "trigger_loss": 0, "trigger_pct": 0}
+    
+    # Calculate rolling 24h realized P/L
+    cutoff = (now - timedelta(hours=24)).isoformat()
+    closed_today = await db.paper_positions.find({
+        "status": "closed",
+        "closed_at": {"$gte": cutoff}
+    }, {"_id": 0, "realized_pnl": 1}).to_list(100)
+    
+    total_loss = sum(p.get("realized_pnl", 0) for p in closed_today if p.get("realized_pnl", 0) < 0)
+    
+    # Get current equity
+    account = await db.paper_accounts.find_one({}, {"_id": 0})
+    equity = account.get("balance", RISK_CONFIG["default_balance"]) if account else RISK_CONFIG["default_balance"]
+    
+    max_daily_loss = equity * RISK_CONFIG["max_daily_loss"]
+    loss_pct = abs(total_loss) / equity * 100 if equity > 0 else 0
+    
+    if abs(total_loss) >= max_daily_loss:
+        lockout_hours = RISK_CONFIG["daily_lockout_hours"]
+        unlock_at = (now + timedelta(hours=lockout_hours)).isoformat()
+        _daily_lockout = {
+            "locked": True,
+            "locked_at": now.isoformat(),
+            "unlock_at": unlock_at,
+            "trigger_loss": round(total_loss, 2),
+            "trigger_pct": round(loss_pct, 2),
+        }
+        logger.warning(f"[V4.6-KILLSWITCH] Daily drawdown LOCKED: ${total_loss:.2f} ({loss_pct:.1f}%) exceeds {RISK_CONFIG['max_daily_loss']*100}% limit. Locked for {lockout_hours}h.")
+        
+        # Journal this event
+        await write_execution_journal("SYSTEM", "KILLSWITCH_ACTIVATED", {
+            "total_loss_24h": round(total_loss, 2),
+            "loss_pct": round(loss_pct, 2),
+            "equity": round(equity, 2),
+            "threshold_pct": RISK_CONFIG["max_daily_loss"] * 100,
+            "locked_until": unlock_at,
+        })
+        
+        return {
+            "locked": True,
+            "reason": f"Daily drawdown ${abs(total_loss):.2f} ({loss_pct:.1f}%) exceeds {RISK_CONFIG['max_daily_loss']*100}% limit",
+            "trigger_loss": round(total_loss, 2),
+            "trigger_pct": round(loss_pct, 2),
+            "unlock_at": unlock_at,
+        }
+    
+    return {
+        "locked": False,
+        "current_loss_24h": round(total_loss, 2),
+        "loss_pct": round(loss_pct, 2),
+        "remaining_budget": round(max_daily_loss - abs(total_loss), 2),
+        "threshold_pct": RISK_CONFIG["max_daily_loss"] * 100,
+    }
+
+
+# ==================== V4.6: PERSISTENT EXECUTION JOURNAL ====================
+
+async def write_execution_journal(symbol: str, decision: str, context: Dict):
+    """V4.6: Persist every execution decision to MongoDB for 30-day audit trail."""
+    entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "symbol": symbol,
+        "decision": decision,  # EXECUTED, OVERRIDDEN, BLOCKED, REJECTED, KILLSWITCH_ACTIVATED
+        "context": context,
+    }
+    try:
+        await db.execution_journal.insert_one(entry)
+    except Exception as e:
+        logger.error(f"[V4.6-JOURNAL] Write error: {e}")
+    return entry
+
+
+async def get_execution_journal(limit: int = 100, symbol: str = None, decision: str = None) -> List[Dict]:
+    """V4.6: Read execution journal entries."""
+    query = {}
+    if symbol:
+        query["symbol"] = symbol.upper()
+    if decision:
+        query["decision"] = decision.upper()
+    entries = await db.execution_journal.find(query, {"_id": 0}).sort("timestamp", -1).to_list(limit)
+    return entries
+
+
+async def get_journal_analytics() -> Dict:
+    """V4.6: Execution journal analytics for 30-day audit."""
+    now = datetime.now(timezone.utc)
+    cutoff_30d = (now - timedelta(days=30)).isoformat()
+    cutoff_24h = (now - timedelta(hours=24)).isoformat()
+    
+    pipeline_30d = [
+        {"$match": {"timestamp": {"$gte": cutoff_30d}}},
+        {"$group": {"_id": "$decision", "count": {"$sum": 1}}}
+    ]
+    pipeline_24h = [
+        {"$match": {"timestamp": {"$gte": cutoff_24h}}},
+        {"$group": {"_id": "$decision", "count": {"$sum": 1}}}
+    ]
+    
+    stats_30d = {doc["_id"]: doc["count"] async for doc in db.execution_journal.aggregate(pipeline_30d)}
+    stats_24h = {doc["_id"]: doc["count"] async for doc in db.execution_journal.aggregate(pipeline_24h)}
+    
+    return {
+        "period_30d": stats_30d,
+        "period_24h": stats_24h,
+        "total_decisions_30d": sum(stats_30d.values()),
+        "total_decisions_24h": sum(stats_24h.values()),
+        "execution_rate_30d": round(stats_30d.get("EXECUTED", 0) / max(sum(stats_30d.values()), 1) * 100, 1),
+        "block_rate_30d": round((stats_30d.get("BLOCKED", 0) + stats_30d.get("REJECTED", 0)) / max(sum(stats_30d.values()), 1) * 100, 1),
+        "override_count_30d": stats_30d.get("OVERRIDDEN", 0),
+        "killswitch_count_30d": stats_30d.get("KILLSWITCH_ACTIVATED", 0),
+    }
+
+
+# ==================== V4.6: SMART GATE OVERRIDE ENGINE ====================
+
+# Track pending override signals (high-confidence signals blocked by gates)
+_pending_overrides: Dict[str, Dict] = {}
+
+
+async def evaluate_override_eligibility(symbol: str, signal_data: Dict, sentiment_gate: Dict, btc_regime: Dict, candles: List[Dict]) -> Dict:
+    """V4.6: Evaluate if a blocked signal qualifies for Smart Override.
+    Conditions: confidence > 8.5 AND liquidity sweep confirmed."""
+    confidence = signal_data.get("confidence", 0)
+    direction = signal_data.get("direction", "")
+    
+    # Condition 1: Signal confidence > 8.5/10
+    high_confidence = confidence >= RISK_CONFIG["override_min_confidence"]
+    
+    # Condition 2: Liquidity sweep confirmed
+    liq_proxy = calculate_liquidity_proxy_boost({}, candles)
+    sweep_confirmed = liq_proxy.get("is_hunt_zone", False)
+    
+    # Both conditions must be met
+    eligible = high_confidence and sweep_confirmed
+    
+    gate_reasons = []
+    if sentiment_gate.get("block"):
+        gate_reasons.append(f"SENTIMENT_GATE: F&G={sentiment_gate.get('fear_greed_value', '?')} ({sentiment_gate.get('fear_greed_class', '?')})")
+    if btc_regime.get("block_altcoin_longs") and direction == "LONG" and symbol != "BTCUSDT":
+        gate_reasons.append(f"BTC_GATE: {btc_regime.get('regime', 'UNKNOWN')}")
+    
+    result = {
+        "eligible": eligible,
+        "symbol": symbol,
+        "direction": direction,
+        "confidence": confidence,
+        "high_confidence": high_confidence,
+        "sweep_confirmed": sweep_confirmed,
+        "sweep_details": liq_proxy.get("reasons", []),
+        "gate_reasons": gate_reasons,
+        "override_risk_pct": RISK_CONFIG["override_risk_per_trade"] * 100,
+        "normal_risk_pct": RISK_CONFIG["max_risk_per_trade"] * 100,
+        "signal_data": {
+            "verdict": signal_data.get("verdict", ""),
+            "entry_price": signal_data.get("trade_setup", {}).get("entry", 0),
+            "stop_loss": signal_data.get("trade_setup", {}).get("stop_loss", 0),
+            "tp1": signal_data.get("trade_setup", {}).get("tp1", 0),
+            "tp2": signal_data.get("trade_setup", {}).get("tp2", 0),
+        },
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    
+    if eligible:
+        _pending_overrides[symbol] = result
+        logger.info(f"[V4.6-OVERRIDE] {symbol}: Override ELIGIBLE — Conf {confidence}/10, Sweep: {'; '.join(liq_proxy.get('reasons', []))}")
+    
+    return result
+
+
 # ==================== TRAILING STOP SYSTEM ====================
 
 async def update_trailing_stops():
@@ -3299,10 +3496,11 @@ def calculate_macro_correlation_score(indices: Dict) -> Dict:
 # ==================== ENHANCED SUPREME VERDICT WITH TRADE SETUP ====================
 
 def calculate_trade_levels(current_price: float, atr: float, direction: str, confidence: float) -> Dict:
-    """Calculate entry, stop loss, and take profit levels"""
+    """Calculate entry, stop loss, and take profit levels.
+    V4.6: ATR-Adaptive Stop = ATR(14) * 2.0 — prevents noise stop-outs."""
     
-    # ATR-based stop loss distance (1.5x ATR)
-    sl_distance = atr * 1.5
+    # V4.6: ATR-Adaptive stop loss distance (2.0x ATR — structural breaks only)
+    sl_distance = atr * 2.0
     
     # Adjust TP based on confidence (higher confidence = wider targets)
     confidence_multiplier = 1 + (confidence / 10 - 0.5) * 0.5  # 0.75 to 1.25
@@ -5781,14 +5979,28 @@ async def auto_trade_on_verdict():
     
     # V4.5: Sentiment/Macro Hard-Gate
     sentiment_gate = await check_sentiment_hard_gate()
-    if sentiment_gate["block"]:
-        log_signal_decision("ALL", "BLOCK", f"V4.5 Sentiment Gate: {'; '.join(sentiment_gate['reasons'])}")
-        return
     
     # V4.5: BTC Correlation Gate (check once per loop, not per symbol)
     btc_regime = await check_btc_market_regime()
     btc_blocks_alts = btc_regime.get("block_altcoin_longs", False)
     btc_reduces_conf = btc_regime.get("reduce_altcoin_confidence", False)
+    
+    # V4.6: Daily Drawdown Kill-Switch
+    killswitch = await check_daily_drawdown_killswitch()
+    if killswitch["locked"]:
+        log_signal_decision("ALL", "BLOCK", f"V4.6 Kill-Switch: {killswitch['reason']}")
+        await write_execution_journal("ALL", "BLOCKED", {
+            "gate": "DAILY_KILLSWITCH",
+            "reason": killswitch["reason"],
+            "trigger_loss": killswitch.get("trigger_loss", 0),
+        })
+        return
+    
+    # V4.5: Sentiment/Macro blocking (with V4.6 override evaluation)
+    gates_blocking = sentiment_gate["block"]
+    if gates_blocking:
+        log_signal_decision("ALL", "BLOCK", f"V4.5 Sentiment Gate: {'; '.join(sentiment_gate['reasons'])}")
+    
     if btc_blocks_alts:
         logger.info(f"[V4.5-BTC-GATE] BTC in {btc_regime['regime']} — altcoin LONG signals BLOCKED")
     
@@ -5858,11 +6070,38 @@ async def auto_trade_on_verdict():
             
             # V4.5: BTC Correlation Gate — Block altcoin LONG if BTC in strong downtrend
             is_altcoin = symbol != "BTCUSDT"
+            symbol_blocked_by_gate = False
+            block_reason = ""
+            
+            if gates_blocking:
+                symbol_blocked_by_gate = True
+                block_reason = "SENTIMENT_GATE"
+            
             if is_altcoin and btc_blocks_alts and direction == "LONG":
-                log_signal_decision(symbol, "BLOCK", f"V4.5 BTC Gate: BTC in {btc_regime['regime']} — altcoin LONG blocked", {
-                    "btc_regime": btc_regime["regime"],
-                    "btc_adx": btc_regime.get("adx_1h"),
+                symbol_blocked_by_gate = True
+                block_reason = f"BTC_GATE ({btc_regime['regime']})"
+            
+            # V4.6: If gate blocks this signal, evaluate override eligibility
+            if symbol_blocked_by_gate:
+                override_eval = await evaluate_override_eligibility(
+                    symbol, verdict_data, sentiment_gate, btc_regime, candles
+                )
+                
+                await write_execution_journal(symbol, "BLOCKED", {
+                    "gate": block_reason,
+                    "verdict": verdict,
+                    "confidence": confidence,
+                    "direction": direction,
+                    "override_eligible": override_eval["eligible"],
+                    "sweep_confirmed": override_eval["sweep_confirmed"],
+                    "fear_greed": sentiment_gate.get("fear_greed_value"),
+                    "btc_regime": btc_regime.get("regime"),
                 })
+                
+                if override_eval["eligible"]:
+                    logger.info(f"[V4.6-OVERRIDE] {symbol}: Blocked by {block_reason} but OVERRIDE ELIGIBLE (Conf: {confidence}, Sweep: True)")
+                else:
+                    log_signal_decision(symbol, "BLOCK", f"V4.6 {block_reason} — Override not eligible (Conf: {confidence:.1f}, Sweep: {override_eval['sweep_confirmed']})")
                 continue
             
             # V4.5: BTC reduces altcoin confidence when 4H bearish
@@ -5961,10 +6200,28 @@ async def auto_trade_on_verdict():
             
             # Log the trade decision
             log_signal_decision(symbol, "ACCEPT", f"Opening {direction} position", {
-                "confidence": confidence,
+                "confidence": adjusted_confidence,
                 "entry": trade_setup["entry"],
                 "stop_loss": trade_setup["stop_loss"],
                 "position_size": pos_sizing["quantity"]
+            })
+            
+            # V4.6: Execution Journal — EXECUTED entry
+            await write_execution_journal(symbol, "EXECUTED", {
+                "direction": direction,
+                "verdict": verdict,
+                "confidence": round(adjusted_confidence, 1),
+                "confidence_raw": round(confidence, 1),
+                "confidence_adjustment": round(confidence_adjustment, 2),
+                "entry_price": trade_setup["entry"],
+                "stop_loss": trade_setup["stop_loss"],
+                "tp1": trade_setup["tp1"],
+                "tp2": trade_setup["tp2"],
+                "risk_pct": pos_sizing["risk_pct"],
+                "position_value": pos_sizing["position_value"],
+                "btc_regime": btc_regime.get("regime"),
+                "fear_greed": sentiment_gate.get("fear_greed_value"),
+                "killswitch_loss_24h": killswitch.get("current_loss_24h", 0),
             })
             
             # Open position
@@ -6954,6 +7211,12 @@ async def get_war_room_data():
     btc_regime = await check_btc_market_regime()
     sentiment = await check_sentiment_hard_gate()
     
+    # V4.6: Kill-switch status
+    killswitch = await check_daily_drawdown_killswitch()
+    
+    # V4.6: Pending overrides
+    pending = list(_pending_overrides.values())
+    
     # Enrich each elite asset with signal strength components
     enriched_elite = []
     for asset in elite_assets:
@@ -6967,7 +7230,6 @@ async def get_war_room_data():
                 highs = [c["high"] for c in candles]
                 lows = [c["low"] for c in candles]
                 
-                # 1. Trend Alignment (EMA 50/200 + ADX > 28)
                 ema50 = np.mean(closes[-50:])
                 ema200 = np.mean(closes[-200:])
                 adx = calculate_adx(highs, lows, closes, 14) or 0
@@ -6993,7 +7255,6 @@ async def get_war_room_data():
                     "aligned": trend_bullish or trend_bearish,
                 }
                 
-                # 2. Volume/POC Proximity (Price within 1 ATR of POC)
                 atr = calculate_atr(highs, lows, closes) or price * 0.02
                 vpvr = calculate_vpvr(candles[-100:]) if len(candles) >= 100 else {}
                 poc = vpvr.get("poc", 0) if vpvr else 0
@@ -7016,7 +7277,6 @@ async def get_war_room_data():
                     "atr": round(atr, 2),
                 }
                 
-                # 3. Liquidity Status (Recent sweep detection)
                 liq_proxy = calculate_liquidity_proxy_boost({}, candles)
                 liq_score = 100 if liq_proxy["is_hunt_zone"] else 0
                 
@@ -7028,7 +7288,6 @@ async def get_war_room_data():
                     "swing_high": liq_proxy.get("swing_high"),
                 }
                 
-                # Composite signal strength (0-100)
                 composite = round(trend_score * 0.4 + vol_score * 0.35 + liq_score * 0.25, 1)
                 signal_strength["composite"] = composite
                 
@@ -7041,14 +7300,12 @@ async def get_war_room_data():
             "signal_strength": signal_strength,
         })
     
-    # Recent signals from DB
     recent_signals = await db.signals.find({}, {"_id": 0}).sort("timestamp", -1).limit(10).to_list(10)
-    
-    # Open positions
     open_positions = await db.paper_positions.find({"status": "open"}, {"_id": 0}).to_list(10)
-    
-    # Account status
     account = await get_paper_trading_account()
+    
+    # V4.6: Journal analytics
+    journal_stats = await get_journal_analytics()
     
     return {
         "elite_assets": enriched_elite,
@@ -7067,8 +7324,12 @@ async def get_war_room_data():
             "block": sentiment.get("block", False),
             "reasons": sentiment.get("reasons", []),
         },
+        "killswitch": killswitch,
+        "pending_overrides": pending,
         "risk_config": {
             "risk_per_trade": RISK_CONFIG["max_risk_per_trade"] * 100,
+            "override_risk": RISK_CONFIG["override_risk_per_trade"] * 100,
+            "max_daily_loss": RISK_CONFIG["max_daily_loss"] * 100,
             "max_open_trades": RISK_CONFIG["max_open_trades"],
         },
         "account": {
@@ -7077,10 +7338,164 @@ async def get_war_room_data():
             "total_trades": account.get("total_trades", 0),
             "win_rate": account.get("win_rate", 0),
         },
+        "journal_stats": journal_stats,
         "open_positions": len(open_positions),
         "recent_signals": recent_signals,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
+
+
+class OverrideRequest(BaseModel):
+    symbol: str
+    confirmation: str  # Must be "CONFIRM_OVERRIDE"
+
+
+@api_router.post("/war-room/override")
+async def execute_smart_override(req: OverrideRequest):
+    """V4.6: Execute Smart Gate Override — 2-step confirmation, 0.5% risk haircut."""
+    symbol = req.symbol.upper()
+    
+    # Step 1: Verify confirmation code
+    if req.confirmation != "CONFIRM_OVERRIDE":
+        raise HTTPException(status_code=400, detail="Invalid confirmation code. Send 'CONFIRM_OVERRIDE'.")
+    
+    # Step 2: Check if override exists and is eligible
+    override = _pending_overrides.get(symbol)
+    if not override:
+        raise HTTPException(status_code=404, detail=f"No pending override for {symbol}")
+    
+    if not override.get("eligible"):
+        raise HTTPException(status_code=400, detail=f"Override for {symbol} is not eligible")
+    
+    # Step 3: Check kill-switch
+    killswitch = await check_daily_drawdown_killswitch()
+    if killswitch["locked"]:
+        raise HTTPException(status_code=423, detail=f"Kill-switch active: {killswitch['reason']}")
+    
+    # Step 4: Check risk limits
+    risk_status = await get_risk_status()
+    if not risk_status["can_trade"]:
+        raise HTTPException(status_code=423, detail="Risk limits reached")
+    
+    # Step 5: Check no existing position
+    existing = await db.paper_positions.find_one({"symbol": symbol, "status": "open"})
+    if existing:
+        raise HTTPException(status_code=409, detail=f"Position already open for {symbol}")
+    
+    # Step 6: Execute with 0.5% risk haircut
+    signal = override["signal_data"]
+    direction = override["direction"]
+    confidence = override["confidence"]
+    
+    entry_price = signal.get("entry_price", 0)
+    stop_loss = signal.get("stop_loss", 0)
+    tp1 = signal.get("tp1", 0)
+    tp2 = signal.get("tp2", 0)
+    
+    if entry_price <= 0 or stop_loss <= 0:
+        raise HTTPException(status_code=400, detail="Invalid trade levels in override signal")
+    
+    # V4.6: Smart Position Sizer with 0.5% override risk
+    account = await get_paper_trading_account()
+    pos_sizing = calculate_smart_position_size(
+        equity=account.get("balance", RISK_CONFIG["default_balance"]),
+        entry_price=entry_price,
+        stop_loss=stop_loss,
+        risk_pct=RISK_CONFIG["override_risk_per_trade"],  # 0.5% instead of 1%
+        confidence=confidence,
+    )
+    
+    reasons = [
+        f"V4.6 SMART OVERRIDE — Counter-trend Sniper entry",
+        f"Confidence: {confidence}/10 (threshold: {RISK_CONFIG['override_min_confidence']})",
+        f"Risk haircut: {RISK_CONFIG['override_risk_per_trade']*100}% (vs {RISK_CONFIG['max_risk_per_trade']*100}%)",
+        f"Gate: {'; '.join(override.get('gate_reasons', []))}",
+        f"Sweep: {'; '.join(override.get('sweep_details', []))}",
+    ]
+    
+    position = await open_paper_position(
+        symbol=symbol,
+        direction=direction,
+        signal_price=entry_price,
+        stop_loss=stop_loss,
+        tp1=tp1,
+        tp2=tp2,
+        tp3=tp2 * 1.5 if tp2 else 0,
+        confidence=confidence,
+        verdict=f"OVERRIDE_{signal.get('verdict', 'BUY')}",
+        reasons=reasons
+    )
+    
+    if position:
+        # Remove from pending
+        _pending_overrides.pop(symbol, None)
+        
+        # Journal OVERRIDDEN entry
+        await write_execution_journal(symbol, "OVERRIDDEN", {
+            "direction": direction,
+            "confidence": confidence,
+            "entry_price": entry_price,
+            "stop_loss": stop_loss,
+            "risk_pct": RISK_CONFIG["override_risk_per_trade"] * 100,
+            "position_value": pos_sizing["position_value"],
+            "gate_reasons": override.get("gate_reasons", []),
+            "sweep_details": override.get("sweep_details", []),
+            "fear_greed": override.get("gate_reasons", [""])[0] if override.get("gate_reasons") else "",
+        })
+        
+        # Broadcast via WS
+        asyncio.create_task(broadcast_new_signal({
+            "symbol": symbol,
+            "direction": direction,
+            "verdict": f"OVERRIDE_{signal.get('verdict', 'BUY')}",
+            "confidence": confidence,
+            "entry_price": entry_price,
+            "stop_loss": stop_loss,
+            "tp1": tp1,
+            "tp2": tp2,
+            "reasons": reasons,
+        }))
+        asyncio.create_task(broadcast_trade_event("trade_opened", position))
+        
+        return {
+            "status": "OVERRIDE_EXECUTED",
+            "symbol": symbol,
+            "direction": direction,
+            "entry_price": entry_price,
+            "stop_loss": stop_loss,
+            "risk_pct": RISK_CONFIG["override_risk_per_trade"] * 100,
+            "position_value": pos_sizing["position_value"],
+            "message": f"Sniper override executed at 0.5% risk. Counter-trend entry.",
+        }
+    
+    raise HTTPException(status_code=500, detail="Failed to open override position")
+
+
+@api_router.get("/war-room/overrides")
+async def get_pending_overrides():
+    """V4.6: Get list of pending Smart Override eligible signals."""
+    return {
+        "pending": list(_pending_overrides.values()),
+        "override_config": {
+            "min_confidence": RISK_CONFIG["override_min_confidence"],
+            "override_risk_pct": RISK_CONFIG["override_risk_per_trade"] * 100,
+            "normal_risk_pct": RISK_CONFIG["max_risk_per_trade"] * 100,
+        }
+    }
+
+
+@api_router.get("/war-room/killswitch")
+async def get_killswitch_status():
+    """V4.6: Get daily drawdown kill-switch status."""
+    return await check_daily_drawdown_killswitch()
+
+
+@api_router.get("/war-room/journal")
+async def get_war_room_journal(limit: int = 50, symbol: str = None, decision: str = None):
+    """V4.6: Get execution journal entries."""
+    entries = await get_execution_journal(limit, symbol, decision)
+    analytics = await get_journal_analytics()
+    return {"entries": entries, "analytics": analytics}
 
 
 @api_router.get("/analytics/position-guidance")
