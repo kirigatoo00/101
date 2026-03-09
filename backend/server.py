@@ -4473,7 +4473,7 @@ async def run_backtest_optimize(symbol: str, months: int = 6) -> Dict:
     optimization_cache["configs_scanned"] = 0
 
     for idx_cfg, cfg in enumerate(BACKTEST_CONFIGS):
-        if idx_cfg % 30 == 0:
+        if idx_cfg % 10 == 0:
             await asyncio.sleep(0)
             # V4.3: Update progress
             optimization_cache["configs_scanned"] = idx_cfg
