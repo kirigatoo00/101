@@ -10,7 +10,8 @@ import {
   X,
   Globe,
   DollarSign,
-  BarChart3
+  BarChart3,
+  Crosshair
 } from "lucide-react";
 import { useState } from "react";
 import { cn } from "@/lib/utils";
@@ -21,6 +22,7 @@ const navItems = [
   { path: "/", label: "Dashboard", icon: LayoutDashboard },
   { path: "/technical", label: "Technical", icon: LineChart },
   { path: "/signals", label: "Signals", icon: Signal },
+  { path: "/war-room", label: "War Room", icon: Crosshair, accent: true },
   { path: "/trading", label: "Trading", icon: DollarSign },
   { path: "/backtest", label: "Backtest", icon: BarChart3 },
   { path: "/sentiment", label: "Sentiment", icon: Brain },
@@ -39,10 +41,15 @@ const NavItem = ({ item, onClick }) => {
           "flex items-center gap-3 px-4 py-3 text-sm font-medium transition-all duration-200",
           "hover:bg-white/5 hover:text-white",
           isActive
-            ? "text-[#00FF94] bg-white/5 border-r-2 border-[#00FF94]"
-            : "text-[#A1A1AA]"
+            ? item.accent
+              ? "text-[#FF6B00] bg-[#FF6B00]/5 border-r-2 border-[#FF6B00]"
+              : "text-[#00FF94] bg-white/5 border-r-2 border-[#00FF94]"
+            : item.accent
+              ? "text-[#FF6B00]/70"
+              : "text-[#A1A1AA]"
         )
       }
+      data-testid={`nav-${item.path.replace('/','')||'dashboard'}`}
     >
       <Icon className="h-5 w-5" />
       <span className="font-sans">{item.label}</span>

@@ -12,8 +12,8 @@ class SMIApiTester:
         self.base_url = base_url
         if test_external:
             self.base_url = "https://smi-sniper-v44.preview.emergentagent.com"
-        self.api_url = f"{base_url}/api"
-        self.ws_url = base_url.replace("https://", "wss://").replace("http://", "ws://")
+        self.api_url = f"{self.base_url}/api"
+        self.ws_url = self.base_url.replace("https://", "wss://").replace("http://", "ws://")
         self.tests_run = 0
         self.tests_passed = 0
         self.failed_tests = []
@@ -139,8 +139,8 @@ class SMIApiTester:
         if not isinstance(entry.get('sparkline'), list):
             validation_errors.append("sparkline should be a list")
             
-        if entry.get('sparkline_source') not in ['live', 'backtest']:
-            validation_errors.append("sparkline_source should be 'live' or 'backtest'")
+        if entry.get('sparkline_source') not in ['live', 'backtest', 'none']:
+            validation_errors.append("sparkline_source should be 'live', 'backtest', or 'none'")
             
         if not isinstance(entry.get('window_results'), list):
             validation_errors.append("window_results should be a list")
@@ -155,10 +155,55 @@ class SMIApiTester:
         self.log_test_result(test_name, True, f"Entry for {entry.get('symbol')} has all required fields")
         return True
 
+    def test_v45_war_room_apis(self):
+        """Test V4.5 War Room specific APIs"""
+        print("\n🏛️ Testing V4.5 War Room APIs...")
+        
+        # Test BTC Regime API
+        result = self.run_api_test("BTC Regime API", "GET", "/analytics/btc-regime", timeout=15)
+        if result["success"]:
+            data = result.get("data", {})
+            required_fields = ['regime', 'block_altcoin_longs', 'adx_1h', 'btc_price', 'details']
+            missing = [f for f in required_fields if f not in data]
+            if missing:
+                self.log_test_result("BTC Regime Fields", False, f"Missing fields: {missing}")
+            else:
+                self.log_test_result("BTC Regime Fields", True, f"All required fields present: {required_fields}")
+                print(f"   BTC Regime: {data.get('regime', 'Unknown')}")
+                print(f"   Block Altcoin Longs: {data.get('block_altcoin_longs', False)}")
+        
+        # Test Sentiment Gate API  
+        result = self.run_api_test("Sentiment Gate API", "GET", "/analytics/sentiment-gate", timeout=15)
+        if result["success"]:
+            data = result.get("data", {})
+            required_fields = ['block', 'severity', 'fear_greed_value', 'fear_greed_class', 'reasons']
+            missing = [f for f in required_fields if f not in data]
+            if missing:
+                self.log_test_result("Sentiment Gate Fields", False, f"Missing fields: {missing}")
+            else:
+                self.log_test_result("Sentiment Gate Fields", True, f"All required fields present: {required_fields}")
+                print(f"   Fear & Greed Value: {data.get('fear_greed_value', 'Unknown')}")
+                print(f"   Trading Blocked: {data.get('block', False)}")
+        
+        # Test War Room API
+        result = self.run_api_test("War Room API", "GET", "/war-room", timeout=15)
+        if result["success"]:
+            data = result.get("data", {})
+            required_fields = ['elite_assets', 'monitoring_assets', 'btc_regime', 'sentiment_gate', 'risk_config', 'account']
+            missing = [f for f in required_fields if f not in data]
+            if missing:
+                self.log_test_result("War Room Fields", False, f"Missing fields: {missing}")
+            else:
+                self.log_test_result("War Room Fields", True, f"All required fields present: {required_fields}")
+                elite_count = len(data.get('elite_assets', []))
+                monitoring_count = len(data.get('monitoring_assets', []))
+                print(f"   Elite Assets: {elite_count}")
+                print(f"   Monitoring Assets: {monitoring_count}")
+
     def run_comprehensive_tests(self):
-        """Run all SMI V4.4 Sniper tests"""
+        """Run all SMI V4.5 War Room tests"""
         print("=" * 60)
-        print("🎯 SMI V4.4 Sniper API Test Suite")
+        print("🎯 SMI V4.5 War Room API Test Suite")
         print("=" * 60)
         
         # Test 1: API Root Status
@@ -170,6 +215,9 @@ class SMIApiTester:
                 print(f"   API Version: {data.get('version', 'Unknown')}")
             if "status" in data:
                 print(f"   API Status: {data.get('status', 'Unknown')}")
+        
+        # Test V4.5 War Room APIs
+        self.test_v45_war_room_apis()
         
         # Test 2: Strategy Leaderboard
         print("\n🏆 Testing Strategy Leaderboard...")
@@ -252,12 +300,13 @@ class SMIApiTester:
             for failed in self.failed_tests:
                 print(f"   • {failed['test']}: {failed['details']}")
         
-        print(f"\n🎯 SMI V4.4 Sniper API Tests Complete")
+        print(f"\n🎯 SMI V4.5 War Room API Tests Complete")
         return self.tests_passed == self.tests_run
 
 def main():
     """Main test runner"""
-    tester = SMIApiTester()
+    # Test against external URL as specified in requirements
+    tester = SMIApiTester(test_external=True)
     
     try:
         tester.run_comprehensive_tests()

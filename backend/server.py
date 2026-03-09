@@ -20,6 +20,7 @@ import feedparser
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.preprocessing import StandardScaler
 import pickle
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -31,6 +32,9 @@ db = client[os.environ['DB_NAME']]
 
 # Create the main app without a prefix
 app = FastAPI(title="Supreme Market Intelligence API v3.0")
+
+# V4.5: Thread pool for CPU-heavy optimization
+_opt_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="opt")
 
 # Create a router with the /api prefix
 api_router = APIRouter(prefix="/api")
@@ -107,7 +111,7 @@ class StatusCheckCreate(BaseModel):
 
 # ==================== RISK MANAGEMENT CONFIG ====================
 RISK_CONFIG = {
-    "max_risk_per_trade": 0.015,     # 1.5% of balance (V4.2: small-account risk rule)
+    "max_risk_per_trade": 0.01,      # V4.5: 1% risk per trade (institutional standard for Paper Trade trial)
     "max_daily_loss": 0.05,           # 5% of balance
     "max_portfolio_drawdown": 0.15,   # 15% max drawdown
     "max_open_trades": 3,             # Max concurrent trades
@@ -1156,7 +1160,11 @@ def calculate_adx(highs: List[float], lows: List[float], closes: List[float], pe
     adx_arr = wilder_smooth(dx, period)
     if len(adx_arr) == 0:
         return None
-    return round(float(adx_arr[-1]), 2)
+    # V4.5: Normalize — Wilder smooth initial uses sum, divide by period for proper 0-100 scale
+    raw_adx = float(adx_arr[-1])
+    if raw_adx > 100:
+        raw_adx = raw_adx / period
+    return round(min(raw_adx, 100.0), 2)
 
 def calculate_realized_volatility(closes: List[float], period: int = 20) -> Optional[float]:
     """Calculate realized volatility (annualized)"""
@@ -1855,6 +1863,339 @@ async def check_economic_event_pause() -> Dict:
         "resume_at": resume_at,
         "checked_at": datetime.now(timezone.utc).isoformat()
     }
+
+# ==================== V4.5 INSTITUTIONAL WAR ROOM — HARD GATES ====================
+
+# V4.5: Hardcoded FOMC schedule 2026 (dates from Federal Reserve calendar)
+FOMC_SCHEDULE_2026 = [
+    "2026-01-28", "2026-01-29",   # Jan meeting
+    "2026-03-18", "2026-03-19",   # Mar meeting
+    "2026-05-06", "2026-05-07",   # May meeting
+    "2026-06-17", "2026-06-18",   # Jun meeting
+    "2026-07-29", "2026-07-30",   # Jul meeting
+    "2026-09-16", "2026-09-17",   # Sep meeting
+    "2026-11-04", "2026-11-05",   # Nov meeting
+    "2026-12-16", "2026-12-17",   # Dec meeting
+]
+
+# V4.5: CPI release schedule 2026 (typically 2nd Tuesday/Wednesday of month)
+CPI_SCHEDULE_2026 = [
+    "2026-01-14", "2026-02-12", "2026-03-12", "2026-04-10",
+    "2026-05-13", "2026-06-11", "2026-07-14", "2026-08-12",
+    "2026-09-10", "2026-10-13", "2026-11-12", "2026-12-10",
+]
+
+# V4.5: Market Regime Cache (refreshed every 60s)
+_btc_regime_cache = {"regime": None, "updated_at": None, "details": {}}
+
+
+async def check_btc_market_regime() -> Dict:
+    """V4.5: BTC Correlation Gate — Dual 1H+4H EMA 50/200 trend detection.
+    If BTC is in a confirmed downtrend on BOTH timeframes, BLOCK all altcoin BUY signals.
+    """
+    global _btc_regime_cache
+    now = datetime.now(timezone.utc)
+    
+    # Cache for 60 seconds to avoid excessive API calls
+    if _btc_regime_cache["updated_at"]:
+        cache_age = (now - datetime.fromisoformat(_btc_regime_cache["updated_at"])).total_seconds()
+        if cache_age < 60 and _btc_regime_cache["regime"]:
+            return _btc_regime_cache
+    
+    try:
+        # Fetch 1H candles (200 bars for EMA 200)
+        candles_1h = await fetch_binance_us_klines("BTCUSDT", "1h", 210)
+        # Fetch 4H candles (200 bars for EMA 200)
+        candles_4h = await fetch_binance_us_klines("BTCUSDT", "4h", 210)
+        
+        if not candles_1h or len(candles_1h) < 200 or not candles_4h or len(candles_4h) < 200:
+            return {"regime": "NEUTRAL", "block_altcoin_longs": False, "details": {"error": "insufficient data"}, "updated_at": now.isoformat()}
+        
+        closes_1h = [c["close"] for c in candles_1h]
+        closes_4h = [c["close"] for c in candles_4h]
+        
+        # Calculate EMAs
+        def ema(data, period):
+            arr = np.array(data, dtype=float)
+            alpha = 2 / (period + 1)
+            result = np.zeros_like(arr)
+            result[0] = arr[0]
+            for i in range(1, len(arr)):
+                result[i] = alpha * arr[i] + (1 - alpha) * result[i - 1]
+            return result
+        
+        ema50_1h = ema(closes_1h, 50)
+        ema200_1h = ema(closes_1h, 200)
+        ema50_4h = ema(closes_4h, 50)
+        ema200_4h = ema(closes_4h, 200)
+        
+        # Current values
+        price_1h = closes_1h[-1]
+        e50_1h = ema50_1h[-1]
+        e200_1h = ema200_1h[-1]
+        e50_4h = ema50_4h[-1]
+        e200_4h = ema200_4h[-1]
+        
+        # Calculate ADX on 1H
+        highs_1h = [c["high"] for c in candles_1h]
+        lows_1h = [c["low"] for c in candles_1h]
+        adx_1h = calculate_adx(highs_1h, lows_1h, closes_1h, 14) or 20
+        
+        # Trend detection
+        bullish_1h = e50_1h > e200_1h and price_1h > e50_1h
+        bearish_1h = e50_1h < e200_1h and price_1h < e50_1h
+        bullish_4h = e50_4h > e200_4h
+        bearish_4h = e50_4h < e200_4h
+        
+        # Strong downtrend = BOTH timeframes bearish
+        strong_downtrend = bearish_1h and bearish_4h
+        # Strong uptrend = BOTH timeframes bullish
+        strong_uptrend = bullish_1h and bullish_4h
+        # Recovery = 1H turning bullish while 4H still bearish
+        recovery = bullish_1h and bearish_4h
+        
+        if strong_downtrend:
+            regime = "STRONG_DOWNTREND"
+        elif strong_uptrend:
+            regime = "STRONG_UPTREND"
+        elif recovery:
+            regime = "RECOVERY"
+        elif bearish_4h:
+            regime = "BEARISH_MACRO"
+        elif bullish_4h:
+            regime = "BULLISH_MACRO"
+        else:
+            regime = "NEUTRAL"
+        
+        # Block altcoin longs if BTC in strong downtrend
+        block_altcoin_longs = bool(strong_downtrend)
+        # Reduce confidence for altcoin longs if BTC bearish on 4H
+        reduce_altcoin_confidence = bool(bearish_4h and not bullish_1h)
+        
+        result = {
+            "regime": regime,
+            "block_altcoin_longs": block_altcoin_longs,
+            "reduce_altcoin_confidence": reduce_altcoin_confidence,
+            "adx_1h": float(round(adx_1h, 1)),
+            "ema50_1h": float(round(e50_1h, 2)),
+            "ema200_1h": float(round(e200_1h, 2)),
+            "ema50_4h": float(round(e50_4h, 2)),
+            "ema200_4h": float(round(e200_4h, 2)),
+            "btc_price": float(round(price_1h, 2)),
+            "details": {
+                "1h_trend": "BULL" if bullish_1h else ("BEAR" if bearish_1h else "NEUTRAL"),
+                "4h_trend": "BULL" if bullish_4h else ("BEAR" if bearish_4h else "NEUTRAL"),
+            },
+            "updated_at": now.isoformat(),
+        }
+        _btc_regime_cache = result
+        return result
+    except Exception as e:
+        logger.error(f"[V4.5-BTC-GATE] Error: {e}")
+        return {"regime": "NEUTRAL", "block_altcoin_longs": False, "reduce_altcoin_confidence": False, "details": {"error": str(e)}, "updated_at": now.isoformat()}
+
+
+async def check_sentiment_hard_gate() -> Dict:
+    """V4.5: Sentiment/Macro Hard-Gate.
+    - Fear & Greed < 20 (Extreme Fear) → BLOCK all trades
+    - FOMC/CPI within 1 hour → BLOCK all trades
+    """
+    now = datetime.now(timezone.utc)
+    block = False
+    reasons = []
+    severity = "none"
+    
+    # 1. Fear & Greed check
+    fg = await fetch_fear_greed_index()
+    fg_value = fg.get("value", 50)
+    fg_class = fg.get("classification", "Neutral")
+    
+    if fg_value < 20:
+        block = True
+        reasons.append(f"Extreme Fear: F&G={fg_value} ({fg_class}) — market panic, all trades blocked")
+        severity = "critical"
+    elif fg_value < 30:
+        reasons.append(f"High Fear: F&G={fg_value} ({fg_class}) — confidence reduced by 15%")
+        severity = "warning"
+    
+    # 2. FOMC/CPI proximity check (within 1 hour)
+    today_str = now.strftime("%Y-%m-%d")
+    tomorrow_str = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+    
+    # Check FOMC
+    fomc_proximity = False
+    for date_str in FOMC_SCHEDULE_2026:
+        if date_str == today_str or date_str == tomorrow_str:
+            # FOMC days: block from 12:00 UTC (2:00 PM EST announcement is ~19:00 UTC)
+            if date_str == today_str:
+                fomc_proximity = True
+                block = True
+                reasons.append(f"FOMC Meeting Day ({date_str}) — all trading blocked")
+                severity = "critical"
+            elif date_str == tomorrow_str:
+                # Day before FOMC: warn but don't block
+                reasons.append(f"FOMC Meeting Tomorrow ({date_str}) — increased caution")
+                if severity != "critical":
+                    severity = "warning"
+            break
+    
+    # Check CPI
+    for date_str in CPI_SCHEDULE_2026:
+        if date_str == today_str:
+            # CPI release day: block around release time (8:30 AM EST = 13:30 UTC)
+            release_hour = 13  # 13:00-14:30 UTC window
+            if abs(now.hour - release_hour) <= 1:
+                block = True
+                reasons.append(f"CPI Release Window ({date_str}) — all trading blocked")
+                severity = "critical"
+            else:
+                reasons.append(f"CPI Release Day ({date_str}) — elevated caution")
+                if severity != "critical":
+                    severity = "warning"
+            break
+    
+    return {
+        "block": block,
+        "severity": severity,
+        "fear_greed_value": fg_value,
+        "fear_greed_class": fg_class,
+        "fomc_proximity": fomc_proximity,
+        "reasons": reasons,
+        "checked_at": now.isoformat(),
+    }
+
+
+def calculate_liquidity_proxy_boost(liquidity_data: Dict, candles: List[Dict]) -> Dict:
+    """V4.5: Liquidation Proxy — detect if entry aligns with liquidity hunt zone.
+    If price sweeps below swing low then reclaims → +20% Signal Confidence boost.
+    """
+    boost = 0.0
+    reasons = []
+    
+    if not candles or len(candles) < 20:
+        return {"boost": 0, "reasons": [], "is_hunt_zone": False}
+    
+    recent = candles[-20:]
+    closes = [c["close"] for c in recent]
+    lows = [c["low"] for c in recent]
+    highs = [c["high"] for c in recent]
+    
+    swing_low = min(lows[:-3])  # Swing low excluding last 3 bars
+    swing_high = max(highs[:-3])
+    current_price = closes[-1]
+    current_low = lows[-1]
+    current_high = highs[-1]
+    
+    # Bullish Liquidity Sweep: wick below swing low, close above
+    if current_low < swing_low and current_price > swing_low:
+        boost = 0.20  # +20% confidence boost
+        reasons.append(f"BULLISH SWEEP: Wick ${current_low:.2f} < Swing Low ${swing_low:.2f}, reclaimed above")
+    
+    # Bearish Liquidity Sweep: wick above swing high, close below
+    if current_high > swing_high and current_price < swing_high:
+        boost = 0.20
+        reasons.append(f"BEARISH SWEEP: Wick ${current_high:.2f} > Swing High ${swing_high:.2f}, rejected below")
+    
+    # Additional: check if near a detected liquidity pool
+    if liquidity_data:
+        pools = liquidity_data.get("pools", [])
+        for pool in pools[:5]:
+            pool_price = pool.get("price", 0)
+            if pool_price > 0 and abs(current_price - pool_price) / pool_price < 0.01:
+                if boost == 0:
+                    boost = 0.10  # Smaller boost for pool proximity
+                reasons.append(f"Near liquidity pool @ ${pool_price:.2f}")
+                break
+    
+    return {
+        "boost": boost,
+        "reasons": reasons,
+        "is_hunt_zone": boost > 0,
+        "swing_low": round(swing_low, 2),
+        "swing_high": round(swing_high, 2),
+    }
+
+
+# ==================== V4.5: SMART POSITION SIZER ====================
+
+def calculate_smart_position_size(
+    equity: float,
+    entry_price: float,
+    stop_loss: float,
+    risk_pct: float = 0.01,  # V4.5: 1% default (configurable)
+    volatility: float = None,
+    consecutive_losses: int = 0,
+    confidence: float = 6.0,
+) -> Dict:
+    """V4.5: Professional Position Sizer.
+    Formula: Position Size = (Account Equity * Risk %) / (Entry Price - Stop Loss Price)
+    Adjustments: volatility scaling, loss streak reduction, confidence scaling.
+    """
+    # Base risk amount
+    adjusted_risk = risk_pct
+    
+    # Reduce risk after consecutive losses
+    if consecutive_losses >= 3:
+        adjusted_risk *= 0.5  # Halve risk after 3 consecutive losses
+    elif consecutive_losses >= 2:
+        adjusted_risk *= 0.75
+    
+    # Volatility adjustment
+    vol_factor = 1.0
+    if volatility and volatility > 0:
+        if volatility > 5:
+            vol_factor = 5 / volatility  # Scale down for high vol
+        elif volatility < 1:
+            vol_factor = 1.1  # Slightly up for low vol
+        adjusted_risk *= vol_factor
+    
+    # Confidence scaling (V4.5: high confidence = slightly larger position)
+    conf_factor = 1.0
+    if confidence >= 8.5:
+        conf_factor = 1.2
+    elif confidence >= 7.5:
+        conf_factor = 1.1
+    elif confidence < 5.5:
+        conf_factor = 0.7
+    adjusted_risk *= conf_factor
+    
+    # Cap risk
+    adjusted_risk = min(adjusted_risk, 0.03)  # Never exceed 3%
+    adjusted_risk = max(adjusted_risk, 0.002)  # Never below 0.2%
+    
+    # Core formula
+    risk_amount = equity * adjusted_risk
+    stop_distance = abs(entry_price - stop_loss)
+    
+    if stop_distance == 0 or entry_price == 0:
+        return {"quantity": 0, "position_value": 0, "risk_amount": 0, "risk_pct": 0, "formula": "N/A"}
+    
+    quantity = risk_amount / stop_distance
+    position_value = quantity * entry_price
+    
+    # Position limits
+    max_position = equity * 0.15  # Max 15% of equity per trade
+    min_position = equity * 0.01   # Min 1% of equity
+    
+    if position_value > max_position:
+        quantity = max_position / entry_price
+        position_value = max_position
+    elif position_value < min_position:
+        quantity = min_position / entry_price
+        position_value = min_position
+    
+    return {
+        "quantity": round(quantity, 6),
+        "position_value": round(position_value, 2),
+        "risk_amount": round(risk_amount, 2),
+        "risk_pct": round(adjusted_risk * 100, 2),
+        "stop_distance": round(stop_distance, 2),
+        "vol_factor": round(vol_factor, 2),
+        "conf_factor": round(conf_factor, 2),
+        "consecutive_losses": consecutive_losses,
+        "formula": f"({equity:.0f} * {adjusted_risk*100:.2f}%) / {stop_distance:.2f} = {quantity:.4f}",
+    }
+
 
 # ==================== TRAILING STOP SYSTEM ====================
 
@@ -4473,12 +4814,11 @@ async def run_backtest_optimize(symbol: str, months: int = 6) -> Dict:
     optimization_cache["configs_scanned"] = 0
 
     for idx_cfg, cfg in enumerate(BACKTEST_CONFIGS):
-        if idx_cfg % 10 == 0:
-            await asyncio.sleep(0)
-            # V4.3: Update progress
+        if idx_cfg % 5 == 0:
+            await asyncio.sleep(0.01)  # V4.5: Yield 10ms every 5 configs for API responsiveness
             optimization_cache["configs_scanned"] = idx_cfg
-            # V4.4: Broadcast progress via WebSocket
-            await broadcast_opt_progress()
+            if idx_cfg % 50 == 0:
+                await broadcast_opt_progress()
         try:
             use_mtf = cfg.get("mtf", False)
             if use_mtf and all(x is None for x in mtf_trend_1h):
@@ -5439,6 +5779,19 @@ async def auto_trade_on_verdict():
     else:
         BOT_STATE["economic_event_pause"] = False
     
+    # V4.5: Sentiment/Macro Hard-Gate
+    sentiment_gate = await check_sentiment_hard_gate()
+    if sentiment_gate["block"]:
+        log_signal_decision("ALL", "BLOCK", f"V4.5 Sentiment Gate: {'; '.join(sentiment_gate['reasons'])}")
+        return
+    
+    # V4.5: BTC Correlation Gate (check once per loop, not per symbol)
+    btc_regime = await check_btc_market_regime()
+    btc_blocks_alts = btc_regime.get("block_altcoin_longs", False)
+    btc_reduces_conf = btc_regime.get("reduce_altcoin_confidence", False)
+    if btc_blocks_alts:
+        logger.info(f"[V4.5-BTC-GATE] BTC in {btc_regime['regime']} — altcoin LONG signals BLOCKED")
+    
     for symbol in PAPER_TRADING_CONFIG["supported_symbols"]:
         try:
             # Check risk limits first
@@ -5503,6 +5856,37 @@ async def auto_trade_on_verdict():
                 log_signal_decision(symbol, "REJECT", "No trade setup available")
                 continue
             
+            # V4.5: BTC Correlation Gate — Block altcoin LONG if BTC in strong downtrend
+            is_altcoin = symbol != "BTCUSDT"
+            if is_altcoin and btc_blocks_alts and direction == "LONG":
+                log_signal_decision(symbol, "BLOCK", f"V4.5 BTC Gate: BTC in {btc_regime['regime']} — altcoin LONG blocked", {
+                    "btc_regime": btc_regime["regime"],
+                    "btc_adx": btc_regime.get("adx_1h"),
+                })
+                continue
+            
+            # V4.5: BTC reduces altcoin confidence when 4H bearish
+            confidence_adjustment = 0
+            if is_altcoin and btc_reduces_conf and direction == "LONG":
+                confidence_adjustment = -1.0
+                logger.info(f"[V4.5-BTC-GATE] {symbol}: Confidence reduced by 1.0 (BTC 4H bearish)")
+            
+            # V4.5: Sentiment Fear reduction
+            if sentiment_gate.get("severity") == "warning" and sentiment_gate.get("fear_greed_value", 50) < 30:
+                confidence_adjustment -= 0.5
+                logger.info(f"[V4.5-SENTIMENT] {symbol}: Confidence reduced by 0.5 (F&G={sentiment_gate['fear_greed_value']})")
+            
+            # V4.5: Liquidation Proxy boost
+            liq_proxy = calculate_liquidity_proxy_boost(liquidity, candles)
+            if liq_proxy["is_hunt_zone"]:
+                liq_boost = liq_proxy["boost"] * confidence  # +20% of current confidence
+                confidence_adjustment += liq_boost
+                logger.info(f"[V4.5-LIQ-PROXY] {symbol}: Confidence boosted by {liq_boost:.1f} ({'; '.join(liq_proxy['reasons'])})")
+            
+            # Apply V4.5 adjustments
+            adjusted_confidence = confidence + confidence_adjustment
+            adjusted_confidence = max(1.0, min(10.0, adjusted_confidence))
+            
             # Position Correlation Control check
             correlation_check = await check_correlation_exposure(symbol, direction)
             if not correlation_check["allowed"]:
@@ -5550,24 +5934,27 @@ async def auto_trade_on_verdict():
                         log_signal_decision(symbol, "REJECT", f"Volume below 1.2x avg ({vol_data/avg_vol:.2f}x) – weak confirmation")
                         continue
             
-            # Calculate dynamic position size
+            # V4.5: Smart Position Sizer
             volatility = indicators.get("realized_volatility") or 5
-            pos_sizing = calculate_dynamic_position_size(
-                risk_status["current_balance"],
-                trade_setup["entry"],
-                trade_setup["stop_loss"],
-                volatility,
-                BOT_STATE["consecutive_losses"]
+            pos_sizing = calculate_smart_position_size(
+                equity=risk_status["current_balance"],
+                entry_price=trade_setup["entry"],
+                stop_loss=trade_setup["stop_loss"],
+                risk_pct=RISK_CONFIG["max_risk_per_trade"],
+                volatility=volatility,
+                consecutive_losses=BOT_STATE["consecutive_losses"],
+                confidence=adjusted_confidence,
             )
             
-            # Prepare reasons
+            # Prepare reasons (V4.5: include gate info)
             reasons = [
                 f"Supreme Verdict: {verdict}",
-                f"Confidence: {confidence}/10 (threshold: {effective_threshold})",
+                f"Confidence: {adjusted_confidence:.1f}/10 (raw: {confidence:.1f}, adj: {confidence_adjustment:+.1f})",
                 f"Regime: {regime.get('regime', 'UNKNOWN')}",
+                f"BTC Regime: {btc_regime.get('regime', 'UNKNOWN')}",
+                f"F&G: {sentiment_gate.get('fear_greed_value', 'N/A')}",
                 f"MTF: {mtf_analysis.get('alignment', 'MIXED')}",
-                f"Liquidity Score: {liquidity_check.get('liquidity_score', 'N/A')}",
-                f"Correlation Exposure: {correlation_check.get('correlated_exposure', 0)}"
+                f"Risk: {pos_sizing['risk_pct']}% | Size: ${pos_sizing['position_value']:.0f}",
             ]
             reasons.extend(verdict_data.get("bullish_factors", [])[:2])
             reasons.extend(verdict_data.get("bearish_factors", [])[:2])
@@ -6539,9 +6926,167 @@ async def set_composite_mode(data: dict):
     )
     return {"mode": mode, "message": f"Composite score mode set to '{mode}'"}
 
+@api_router.get("/analytics/btc-regime")
+async def get_btc_regime():
+    """V4.5: Get current BTC market regime for correlation gate."""
+    return await check_btc_market_regime()
+
+@api_router.get("/analytics/sentiment-gate")
+async def get_sentiment_gate():
+    """V4.5: Get sentiment hard-gate status."""
+    return await check_sentiment_hard_gate()
+
+@api_router.get("/war-room")
+async def get_war_room_data():
+    """V4.5: Institutional War Room — only ROBUST assets with PF > 1.7, enriched with signal strength."""
+    # Get leaderboard data
+    lb_response = await get_strategy_leaderboard()
+    leaderboard = lb_response.get("leaderboard", [])
+    
+    # Filter: ROBUST 3/3 with PF > 1.7
+    elite_assets = [e for e in leaderboard if e.get("is_robust") and e.get("profit_factor", 0) >= 1.7]
+    
+    # Also include "near-elite" (ROBUST or 2/3 with PF > 1.5) for monitoring
+    monitoring_assets = [e for e in leaderboard if not (e.get("is_robust") and e.get("profit_factor", 0) >= 1.7)
+                         and (e.get("windows_passed", 0) >= 2 or e.get("profit_factor", 0) >= 1.5)]
+    
+    # Get BTC regime and sentiment
+    btc_regime = await check_btc_market_regime()
+    sentiment = await check_sentiment_hard_gate()
+    
+    # Enrich each elite asset with signal strength components
+    enriched_elite = []
+    for asset in elite_assets:
+        sym = asset["symbol"]
+        signal_strength = {}
+        
+        try:
+            candles = await fetch_binance_us_klines(sym, "1h", 210)
+            if candles and len(candles) >= 200:
+                closes = [c["close"] for c in candles]
+                highs = [c["high"] for c in candles]
+                lows = [c["low"] for c in candles]
+                
+                # 1. Trend Alignment (EMA 50/200 + ADX > 28)
+                ema50 = np.mean(closes[-50:])
+                ema200 = np.mean(closes[-200:])
+                adx = calculate_adx(highs, lows, closes, 14) or 0
+                price = closes[-1]
+                
+                trend_bullish = price > ema50 > ema200
+                trend_bearish = price < ema50 < ema200
+                trend_strong = adx > 28
+                trend_score = 0
+                if trend_bullish or trend_bearish:
+                    trend_score += 50
+                if trend_strong:
+                    trend_score += 50
+                elif adx > 22:
+                    trend_score += 25
+                
+                signal_strength["trend"] = {
+                    "score": trend_score,
+                    "direction": "BULL" if trend_bullish else ("BEAR" if trend_bearish else "NEUTRAL"),
+                    "adx": round(adx, 1),
+                    "ema50": round(ema50, 2),
+                    "ema200": round(ema200, 2),
+                    "aligned": trend_bullish or trend_bearish,
+                }
+                
+                # 2. Volume/POC Proximity (Price within 1 ATR of POC)
+                atr = calculate_atr(highs, lows, closes) or price * 0.02
+                vpvr = calculate_vpvr(candles[-100:]) if len(candles) >= 100 else {}
+                poc = vpvr.get("poc", 0) if vpvr else 0
+                poc_dist = abs(price - poc) if poc > 0 else float('inf')
+                within_atr = poc_dist <= atr if poc > 0 else False
+                
+                vol_score = 0
+                if within_atr:
+                    vol_score = 100
+                elif poc > 0 and poc_dist <= atr * 2:
+                    vol_score = 50
+                elif poc > 0:
+                    vol_score = 25
+                
+                signal_strength["volume_poc"] = {
+                    "score": vol_score,
+                    "poc_price": round(poc, 2) if poc else None,
+                    "distance_atr": round(poc_dist / atr, 2) if atr > 0 else None,
+                    "within_1_atr": within_atr,
+                    "atr": round(atr, 2),
+                }
+                
+                # 3. Liquidity Status (Recent sweep detection)
+                liq_proxy = calculate_liquidity_proxy_boost({}, candles)
+                liq_score = 100 if liq_proxy["is_hunt_zone"] else 0
+                
+                signal_strength["liquidity"] = {
+                    "score": liq_score,
+                    "is_hunt_zone": liq_proxy["is_hunt_zone"],
+                    "reasons": liq_proxy.get("reasons", []),
+                    "swing_low": liq_proxy.get("swing_low"),
+                    "swing_high": liq_proxy.get("swing_high"),
+                }
+                
+                # Composite signal strength (0-100)
+                composite = round(trend_score * 0.4 + vol_score * 0.35 + liq_score * 0.25, 1)
+                signal_strength["composite"] = composite
+                
+        except Exception as e:
+            logger.error(f"[WAR-ROOM] Signal strength error for {sym}: {e}")
+            signal_strength = {"trend": {"score": 0}, "volume_poc": {"score": 0}, "liquidity": {"score": 0}, "composite": 0}
+        
+        enriched_elite.append({
+            **asset,
+            "signal_strength": signal_strength,
+        })
+    
+    # Recent signals from DB
+    recent_signals = await db.signals.find({}, {"_id": 0}).sort("timestamp", -1).limit(10).to_list(10)
+    
+    # Open positions
+    open_positions = await db.paper_positions.find({"status": "open"}, {"_id": 0}).to_list(10)
+    
+    # Account status
+    account = await get_paper_trading_account()
+    
+    return {
+        "elite_assets": enriched_elite,
+        "monitoring_assets": monitoring_assets,
+        "btc_regime": {
+            "regime": btc_regime.get("regime", "UNKNOWN"),
+            "btc_price": btc_regime.get("btc_price", 0),
+            "adx_1h": btc_regime.get("adx_1h", 0),
+            "details": btc_regime.get("details", {}),
+            "block_altcoin_longs": btc_regime.get("block_altcoin_longs", False),
+        },
+        "sentiment_gate": {
+            "fear_greed_value": sentiment.get("fear_greed_value", 50),
+            "fear_greed_class": sentiment.get("fear_greed_class", "Neutral"),
+            "severity": sentiment.get("severity", "none"),
+            "block": sentiment.get("block", False),
+            "reasons": sentiment.get("reasons", []),
+        },
+        "risk_config": {
+            "risk_per_trade": RISK_CONFIG["max_risk_per_trade"] * 100,
+            "max_open_trades": RISK_CONFIG["max_open_trades"],
+        },
+        "account": {
+            "balance": account.get("balance", 0),
+            "total_pnl": account.get("total_pnl", 0),
+            "total_trades": account.get("total_trades", 0),
+            "win_rate": account.get("win_rate", 0),
+        },
+        "open_positions": len(open_positions),
+        "recent_signals": recent_signals,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 @api_router.get("/analytics/position-guidance")
 async def get_position_guidance():
     """Get real-time guidance report for all open positions"""
+    # V4.5: Include War Room context in position guidance
     positions = await db.paper_positions.find({"status": "open"}, {"_id": 0}).to_list(20)
     result = []
     for pos in positions:
