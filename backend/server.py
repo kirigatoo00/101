@@ -7331,6 +7331,8 @@ async def get_war_room_data():
             "override_risk": RISK_CONFIG["override_risk_per_trade"] * 100,
             "max_daily_loss": RISK_CONFIG["max_daily_loss"] * 100,
             "max_open_trades": RISK_CONFIG["max_open_trades"],
+            "atr_sl_multiplier": 2.0,
+            "override_min_confidence": RISK_CONFIG["override_min_confidence"],
         },
         "account": {
             "balance": account.get("balance", 0),
