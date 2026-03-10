@@ -5211,32 +5211,59 @@ async def run_backtest_optimize(symbol: str, months: int = 6) -> Dict:
             "timestamp":     datetime.now(timezone.utc).isoformat(),
         }
 
-    # V4.2+V4.4: Tiered selection (all results already passed 3/3 windows)
-    results.sort(key=lambda x: x["total_pl"], reverse=True)
+    # V4.7: Low-threshold safety gate — configs with sig <= 3.0 must pass
+    # stricter criteria (PF > 1.7 AND DD < 15%) to prevent noise-trading
+    def _low_threshold_safe(r) -> bool:
+        if r["sig_threshold"] <= 3.0:
+            return r["profit_factor"] > 1.7 and r["max_drawdown"] < 15.0
+        return True  # higher thresholds pass without extra gate
+
+    results_gated = [r for r in results if _low_threshold_safe(r)]
+    low_thresh_blocked = len(results) - len(results_gated)
+    if low_thresh_blocked > 0:
+        logger.info(f"[OPTIMIZE-V4.7] {symbol}: {low_thresh_blocked} low-threshold configs blocked (PF<=1.7 or DD>=15%)")
+
+    # V4.2+V4.4+V4.7: Tiered selection (all results already passed 3/3 windows + V4.7 gate)
+    results_gated.sort(key=lambda x: x["total_pl"], reverse=True)
     tiers = [
         # V4.4 Sniper: Highest priority — sniper MTF configs with strong PF
-        [r for r in results if r["filter_type"] in ("sniper_mtf", "sniper", "sniper_elite")
+        [r for r in results_gated if r["filter_type"] in ("sniper_mtf", "sniper", "sniper_elite")
          and 52.0 <= r["win_rate"] <= 68.0 and r["profit_factor"] >= 1.7
          and r["total_pl"] > 0 and r["total_trades"] >= 12],
-        [r for r in results if r["filter_type"] == "mtf_strict"
+        [r for r in results_gated if r["filter_type"] == "mtf_strict"
          and 52.0 <= r["win_rate"] <= 68.0 and r["profit_factor"] >= 1.5
          and r["total_pl"] > 0 and r["total_trades"] >= 15],
-        [r for r in results if 52.0 <= r["win_rate"] <= 68.0
+        [r for r in results_gated if 52.0 <= r["win_rate"] <= 68.0
          and r["profit_factor"] >= 1.5 and r["total_pl"] > 0 and r["total_trades"] >= 15],
-        [r for r in results if r["filter_type"] == "mtf_strict" and r["win_rate"] >= 50.0],
-        [r for r in results if r["win_rate"] >= 50.0],
-        results,
+        [r for r in results_gated if r["filter_type"] == "mtf_strict" and r["win_rate"] >= 50.0],
+        [r for r in results_gated if r["win_rate"] >= 50.0],
+        results_gated,
     ]
-    chosen = results[0]
+    chosen = results_gated[0] if results_gated else (results[0] if results else None)
+    if not chosen:
+        # All results blocked by V4.7 gate — fall through to non-robust path
+        best_nr = non_robust_candidates[0] if non_robust_candidates else None
+        optimization_cache["last_run"] = datetime.now(timezone.utc).isoformat()
+        optimization_cache.setdefault("non_robust_best", {})[symbol] = best_nr
+        optimization_cache.setdefault("non_robust_candidates", {})[symbol] = non_robust_candidates[:5]
+        if best_nr:
+            optimization_cache["best_configs"][symbol] = best_nr
+            optimization_cache["win_rates"][symbol] = best_nr["win_rate"]
+        return {
+            "symbol": symbol, "best_config": best_nr, "configs_tested": len(BACKTEST_CONFIGS),
+            "configs_passed": 0, "non_robust_candidates": non_robust_candidates[:5],
+            "hint": "All robust configs blocked by V4.7 low-threshold safety gate.",
+            "target_reached": False, "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
     for tier in tiers:
         if tier:
             chosen = max(tier, key=lambda x: x["total_pl"])
             break
 
-    strong = [r for r in results if r["is_strong"]]
+    strong = [r for r in results_gated if r["is_strong"]]
 
     def _best_in_group(ft: str):
-        group = [r for r in results if r["filter_type"] == ft]
+        group = [r for r in results_gated if r["filter_type"] == ft]
         qual = [r for r in group if r["win_rate"] >= 50.0]
         pool = qual if qual else group
         return max(pool, key=lambda x: x["total_pl"]) if pool else None
@@ -5248,7 +5275,7 @@ async def run_backtest_optimize(symbol: str, months: int = 6) -> Dict:
 
     optimization_cache["last_run"]             = datetime.now(timezone.utc).isoformat()
     optimization_cache["best_configs"][symbol] = chosen
-    optimization_cache["all_results"][symbol]  = results
+    optimization_cache["all_results"][symbol]  = results  # Keep full results for edge audit
     optimization_cache["win_rates"][symbol]    = chosen["win_rate"]
     optimization_cache.setdefault("group_bests", {})[symbol] = {
         "relaxed": relaxed_best,
@@ -5274,6 +5301,8 @@ async def run_backtest_optimize(symbol: str, months: int = 6) -> Dict:
         "all_results":       results,
         "configs_tested":    len(BACKTEST_CONFIGS),
         "configs_passed":    len(results),
+        "configs_passed_gated": len(results_gated),
+        "low_threshold_blocked": low_thresh_blocked,
         "configs_by_type":   counts,
         "relaxed_best":      relaxed_best,
         "strict_best":       strict_best,
@@ -5289,6 +5318,7 @@ async def run_backtest_optimize(symbol: str, months: int = 6) -> Dict:
             "min_wr_per_window":     50,
             "min_pf_per_window":     1.5,
             "min_trades_per_window": MIN_TRADES_PER_WINDOW,
+            "v47_low_threshold_gate": {"sig_max": 3.0, "min_pf": 1.7, "max_dd": 15.0},
         },
         "strong_criteria": {"min_avg_wr": 55, "min_val_wr": 52, "min_pf": 1.7, "max_dd": 20},
         "target_reached":    chosen["win_rate"] >= 65.0 and chosen["profit_factor"] >= 1.7,
@@ -7193,6 +7223,135 @@ async def get_sentiment_gate():
     """V4.5: Get sentiment hard-gate status."""
     return await check_sentiment_hard_gate()
 
+
+# ==================== V4.7: EDGE AUDIT & EQUITY CURVE ====================
+
+def _compute_edge_audit() -> Dict:
+    """V4.7: Compute Edge Audit stats from optimization_cache for War Room header."""
+    total_configs_tested = len(BACKTEST_CONFIGS)
+    all_results = optimization_cache.get("all_results", {})
+    best_configs = optimization_cache.get("best_configs", {})
+
+    # Aggregate all robust results across symbols
+    total_profitable = 0
+    total_results = 0
+    for sym, sym_results in all_results.items():
+        for r in sym_results:
+            total_results += 1
+            if r.get("total_pl", 0) > 0:
+                total_profitable += 1
+
+    profitable_pct = round(total_profitable / max(total_results, 1) * 100, 1)
+
+    # Average PF of currently active ROBUST strategies
+    robust_pfs = []
+    for sym, cfg in best_configs.items():
+        if cfg and cfg.get("is_robust") and cfg.get("profit_factor", 0) > 0:
+            robust_pfs.append(cfg["profit_factor"])
+    avg_pf_robust = round(sum(robust_pfs) / max(len(robust_pfs), 1), 2) if robust_pfs else 0
+
+    return {
+        "total_configs_tested": total_configs_tested,
+        "total_results_evaluated": total_results,
+        "profitable_configs": total_profitable,
+        "profitable_pct": profitable_pct,
+        "active_robust_count": len(robust_pfs),
+        "avg_profit_factor_robust": avg_pf_robust,
+        "last_optimization": optimization_cache.get("last_run"),
+        "run_count": optimization_cache.get("run_count", 0),
+    }
+
+
+@api_router.get("/war-room/equity-curve")
+async def get_equity_curve():
+    """V4.7: Equity curve data from trade journal + execution journal for War Room chart."""
+    starting_balance = RISK_CONFIG["default_balance"]
+    data_points = []
+
+    # 1. Collect closed trades from trade_journal (actual P/L events)
+    trades = await db.trade_journal.find({}, {"_id": 0}).sort("closed_at", 1).to_list(2000)
+
+    # 2. Collect execution journal events (BLOCKED, OVERRIDDEN) for markers
+    journal_events = await db.execution_journal.find(
+        {"decision": {"$in": ["BLOCKED", "OVERRIDDEN", "EXECUTED", "REJECTED"]}},
+        {"_id": 0}
+    ).sort("timestamp", 1).to_list(2000)
+
+    # Build event markers map: timestamp -> event_type
+    event_markers = []
+    for ev in journal_events:
+        decision = ev.get("decision", "")
+        if decision == "EXECUTED":
+            marker_type = "executed"
+        elif decision == "BLOCKED" or decision == "REJECTED":
+            marker_type = "blocked"
+        elif decision == "OVERRIDDEN":
+            marker_type = "overridden"
+        else:
+            continue
+        event_markers.append({
+            "timestamp": ev.get("timestamp", ""),
+            "type": marker_type,
+            "symbol": ev.get("symbol", ""),
+            "decision": decision,
+        })
+
+    # 3. Build equity curve from trades
+    balance = starting_balance
+    # Starting point
+    if trades:
+        first_trade_ts = trades[0].get("opened_at") or trades[0].get("closed_at", "")
+        data_points.append({
+            "timestamp": first_trade_ts,
+            "balance": round(balance, 2),
+            "event_type": "start",
+            "symbol": "",
+            "pnl": 0,
+        })
+
+    for trade in trades:
+        pnl = trade.get("pnl", 0)
+        balance += pnl
+        closed_at = trade.get("closed_at", "")
+        verdict = trade.get("verdict", "")
+        if "OVERRIDE" in verdict.upper():
+            event_type = "overridden"
+        else:
+            event_type = "executed"
+        data_points.append({
+            "timestamp": closed_at,
+            "balance": round(balance, 2),
+            "event_type": event_type,
+            "symbol": trade.get("symbol", ""),
+            "pnl": round(pnl, 2),
+            "pnl_pct": trade.get("pnl_pct", 0),
+            "direction": trade.get("direction", ""),
+        })
+
+    # 4. Interleave blocked events as zero-PnL markers at the running balance
+    for marker in event_markers:
+        if marker["type"] == "blocked":
+            data_points.append({
+                "timestamp": marker["timestamp"],
+                "balance": round(balance, 2),  # no balance change for blocks
+                "event_type": "blocked",
+                "symbol": marker["symbol"],
+                "pnl": 0,
+            })
+
+    # Sort by timestamp
+    data_points.sort(key=lambda x: x.get("timestamp", ""))
+
+    return {
+        "starting_balance": starting_balance,
+        "current_balance": round(balance, 2),
+        "total_pnl": round(balance - starting_balance, 2),
+        "total_trades": len(trades),
+        "data_points": data_points,
+        "event_markers": event_markers,
+    }
+
+
 @api_router.get("/war-room")
 async def get_war_room_data():
     """V4.5: Institutional War Room — only ROBUST assets with PF > 1.7, enriched with signal strength."""
@@ -7307,6 +7466,9 @@ async def get_war_room_data():
     # V4.6: Journal analytics
     journal_stats = await get_journal_analytics()
     
+    # V4.7: Edge Audit stats from optimization cache
+    edge_audit = _compute_edge_audit()
+    
     return {
         "elite_assets": enriched_elite,
         "monitoring_assets": monitoring_assets,
@@ -7326,6 +7488,7 @@ async def get_war_room_data():
         },
         "killswitch": killswitch,
         "pending_overrides": pending,
+        "edge_audit": edge_audit,
         "risk_config": {
             "risk_per_trade": RISK_CONFIG["max_risk_per_trade"] * 100,
             "override_risk": RISK_CONFIG["override_risk_per_trade"] * 100,

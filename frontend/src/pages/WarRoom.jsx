@@ -5,11 +5,15 @@ import {
   Crosshair, Shield, ShieldCheck, ShieldAlert, TrendingUp, TrendingDown, Volume2,
   VolumeX, Zap, Wifi, WifiOff, RefreshCw, AlertTriangle, Lock, Unlock,
   Activity, BarChart3, Target, ArrowUp, ArrowDown, Minus, Crown,
-  FileText, AlertCircle, CheckCircle, XCircle, BookOpen
+  FileText, AlertCircle, CheckCircle, XCircle, BookOpen, LineChart, FlaskConical
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
+import {
+  AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer,
+  ReferenceDot
+} from "recharts";
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 const WS_URL = process.env.REACT_APP_BACKEND_URL?.replace("https://", "wss://").replace("http://", "ws://");
@@ -370,9 +374,161 @@ function LiveSignalFeed({ signals, wsConnected }) {
   );
 }
 
+/* ── V4.7: Edge Audit Panel ────────────────────────────────── */
+function EdgeAuditPanel({ audit }) {
+  if (!audit) return null;
+  const pctColor = audit.profitable_pct >= 10 ? "#00FF94" : audit.profitable_pct >= 5 ? "#FFD600" : "#FF8C00";
+  const pfColor = audit.avg_profit_factor_robust >= 1.7 ? "#00FF94" : audit.avg_profit_factor_robust >= 1.5 ? "#FFD600" : "#FF8C00";
+  return (
+    <div className="flex items-center gap-4 px-4 py-2.5 bg-[#0a0a0a] border border-[#1c1c1e] rounded text-[10px] font-mono" data-testid="edge-audit-panel">
+      <div className="flex items-center gap-1.5">
+        <FlaskConical className="h-3.5 w-3.5 text-[#A78BFA]" />
+        <span className="text-[#A78BFA] uppercase tracking-wider font-bold">Edge Audit</span>
+      </div>
+      <div className="h-3 w-px bg-[#1c1c1e]" />
+      <div>
+        <span className="text-[#555]">Configs Tested: </span>
+        <span className="text-white font-bold">{audit.total_configs_tested?.toLocaleString()}</span>
+      </div>
+      <div>
+        <span className="text-[#555]">Profitable: </span>
+        <span style={{ color: pctColor }} className="font-bold">{audit.profitable_configs}</span>
+        <span className="text-[#555]"> / {audit.total_results_evaluated} </span>
+        <span style={{ color: pctColor }} className="font-bold">({audit.profitable_pct}%)</span>
+      </div>
+      <div>
+        <span className="text-[#555]">Robust Avg PF: </span>
+        <span style={{ color: pfColor }} className="font-bold">{audit.avg_profit_factor_robust || "N/A"}</span>
+      </div>
+      <div>
+        <span className="text-[#555]">Active ROBUST: </span>
+        <span className="text-white font-bold">{audit.active_robust_count}</span>
+      </div>
+      {audit.last_optimization && (
+        <span className="text-[#333] ml-auto">
+          Last: {new Date(audit.last_optimization).toLocaleTimeString()}
+        </span>
+      )}
+    </div>
+  );
+}
+
+/* ── V4.7: Custom Dot for Equity Curve ────────────────────── */
+function EquityDot({ cx, cy, payload }) {
+  if (!cx || !cy || !payload) return null;
+  const t = payload.event_type;
+  if (t === "start") return null;
+  const colors = { executed: "#00FF94", blocked: "#FF0055", overridden: "#FF8C00" };
+  const c = colors[t] || "#555";
+  const r = t === "blocked" ? 3 : 4;
+  return <circle cx={cx} cy={cy} r={r} fill={c} stroke={c} strokeWidth={1} opacity={0.9} />;
+}
+
+/* ── V4.7: Equity Curve Tooltip ───────────────────────────── */
+function EquityCurveTooltip({ active, payload }) {
+  if (!active || !payload?.[0]) return null;
+  const d = payload[0].payload;
+  const typeLabels = { executed: "EXECUTED", blocked: "BLOCKED", overridden: "OVERRIDDEN", start: "START" };
+  const typeColors = { executed: "#00FF94", blocked: "#FF0055", overridden: "#FF8C00", start: "#A1A1AA" };
+  return (
+    <div className="bg-[#111] border border-[#1c1c1e] rounded p-2 text-[9px] font-mono shadow-xl">
+      <p className="text-[#555] mb-1">{d.timestamp ? new Date(d.timestamp).toLocaleString() : ""}</p>
+      <p className="text-white font-bold">${d.balance?.toFixed(2)}</p>
+      {d.symbol && <p className="text-[#A1A1AA]">{d.symbol.replace("USDT","")}</p>}
+      <p style={{ color: typeColors[d.event_type] || "#555" }}>{typeLabels[d.event_type] || d.event_type}</p>
+      {d.pnl !== 0 && (
+        <p className={d.pnl >= 0 ? "text-[#00FF94]" : "text-[#FF0055]"}>
+          {d.pnl >= 0 ? "+" : ""}${d.pnl?.toFixed(2)}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/* ── V4.7: Equity Curve Chart ─────────────────────────────── */
+function EquityCurveChart({ equityCurve }) {
+  if (!equityCurve) return null;
+  const pts = equityCurve.data_points || [];
+  const hasTrades = pts.some(p => p.event_type !== "start" && p.event_type !== "blocked");
+  const startBal = equityCurve.starting_balance || 1000;
+  const curBal = equityCurve.current_balance || startBal;
+  const totalPnl = equityCurve.total_pnl || 0;
+  const pnlColor = totalPnl >= 0 ? "#00FF94" : "#FF0055";
+  const gradientId = totalPnl >= 0 ? "eqGradGreen" : "eqGradRed";
+  const lineColor = totalPnl >= 0 ? "#00FF94" : "#FF0055";
+
+  // Count markers
+  const executed = pts.filter(p => p.event_type === "executed").length;
+  const blocked = pts.filter(p => p.event_type === "blocked").length;
+  const overridden = pts.filter(p => p.event_type === "overridden").length;
+
+  return (
+    <div className="p-4 bg-[#0a0a0a] border border-[#1c1c1e] rounded-lg" data-testid="equity-curve-chart">
+      <div className="flex items-center justify-between mb-3">
+        <div className="flex items-center gap-2">
+          <LineChart className="h-4 w-4 text-[#A78BFA]" />
+          <h3 className="text-xs font-mono font-bold text-white uppercase tracking-wider">Equity Curve</h3>
+          <span className="text-[8px] text-[#555] font-mono">V4.7 Trial</span>
+        </div>
+        <div className="flex items-center gap-3 text-[9px] font-mono">
+          <span style={{ color: pnlColor }} className="font-bold">${curBal.toFixed(2)}</span>
+          <span style={{ color: pnlColor }}>({totalPnl >= 0 ? "+" : ""}{totalPnl.toFixed(2)})</span>
+        </div>
+      </div>
+
+      {/* Legend */}
+      <div className="flex items-center gap-4 mb-2 text-[8px] font-mono">
+        <div className="flex items-center gap-1">
+          <div className="w-2 h-2 rounded-full bg-[#00FF94]" />
+          <span className="text-[#555]">Executed ({executed})</span>
+        </div>
+        <div className="flex items-center gap-1">
+          <div className="w-2 h-2 rounded-full bg-[#FF0055]" />
+          <span className="text-[#555]">Blocked ({blocked})</span>
+        </div>
+        <div className="flex items-center gap-1">
+          <div className="w-2 h-2 rounded-full bg-[#FF8C00]" />
+          <span className="text-[#555]">Overridden ({overridden})</span>
+        </div>
+      </div>
+
+      {!hasTrades ? (
+        <div className="text-center py-10 text-[#555]">
+          <LineChart className="h-8 w-8 mx-auto mb-2 text-[#333]" />
+          <p className="text-xs font-mono">No trades yet — equity curve begins with first execution</p>
+          <p className="text-[10px] font-mono text-[#333] mt-1">{blocked} blocked signals recorded</p>
+        </div>
+      ) : (
+        <ResponsiveContainer width="100%" height={220}>
+          <AreaChart data={pts} margin={{ top: 5, right: 5, bottom: 5, left: 5 }}>
+            <defs>
+              <linearGradient id="eqGradGreen" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="#00FF94" stopOpacity={0.15} />
+                <stop offset="100%" stopColor="#00FF94" stopOpacity={0} />
+              </linearGradient>
+              <linearGradient id="eqGradRed" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="#FF0055" stopOpacity={0.15} />
+                <stop offset="100%" stopColor="#FF0055" stopOpacity={0} />
+              </linearGradient>
+            </defs>
+            <XAxis dataKey="timestamp" hide />
+            <YAxis domain={["auto", "auto"]} hide />
+            <Tooltip content={<EquityCurveTooltip />} />
+            <Area
+              type="monotone" dataKey="balance" stroke={lineColor} strokeWidth={2}
+              fill={`url(#${gradientId})`} dot={<EquityDot />} isAnimationActive={false}
+            />
+          </AreaChart>
+        </ResponsiveContainer>
+      )}
+    </div>
+  );
+}
+
 /* ── MAIN WAR ROOM COMPONENT ────────────────────────────── */
 export default function WarRoom() {
   const [data, setData] = useState(null);
+  const [equityCurve, setEquityCurve] = useState(null);
   const [loading, setLoading] = useState(true);
   const [wsConnected, setWsConnected] = useState(false);
   const [liveSignals, setLiveSignals] = useState([]);
@@ -382,9 +538,10 @@ export default function WarRoom() {
   const audioRef = useRef(null);
 
   const fetchWarRoom = useCallback(async () => {
-    try { const res = await axios.get(`${API}/war-room`); setData(res.data); }
-    catch (e) { /* silent */ }
-    finally { setLoading(false); }
+    const warP = axios.get(`${API}/war-room`).then(r => setData(r.data)).catch(() => {});
+    const eqP = axios.get(`${API}/war-room/equity-curve`).then(r => setEquityCurve(r.data)).catch(() => {});
+    await Promise.allSettled([warP, eqP]);
+    setLoading(false);
   }, []);
 
   const playChime = useCallback(() => {
@@ -462,10 +619,10 @@ export default function WarRoom() {
             <div className="p-2 bg-[#FF6B00]/10 rounded"><Crosshair className="h-5 w-5 text-[#FF6B00]" /></div>
             <div>
               <h1 className="font-mono text-base font-bold text-white uppercase tracking-wider flex items-center gap-2">
-                War Room <span className="text-[10px] text-[#FF6B00] font-normal">V4.6</span>
-                <span className="text-[8px] text-[#555] font-normal">Final Shield</span>
+                War Room <span className="text-[10px] text-[#FF6B00] font-normal">V4.7</span>
+                <span className="text-[8px] text-[#555] font-normal">Scale &amp; Shield</span>
               </h1>
-              <p className="text-[10px] text-[#555] font-mono">ROBUST 3/3 + PF &gt; 1.7 | ATR-Adaptive SL | 3% Daily Kill-Switch</p>
+              <p className="text-[10px] text-[#555] font-mono">ROBUST 3/3 + PF &gt; 1.7 | ATR-Adaptive SL | 3% Daily Kill-Switch | Equity Curve</p>
             </div>
           </div>
           <div className="flex items-center gap-3">
@@ -510,9 +667,14 @@ export default function WarRoom() {
         </span>
       </div>
 
+      {/* V4.7: Edge Audit Panel */}
+      <EdgeAuditPanel audit={data?.edge_audit} />
+
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         {/* Left: Elite + Overrides + Monitoring */}
         <div className="lg:col-span-2 space-y-4">
+          {/* V4.7: Equity Curve */}
+          <EquityCurveChart equityCurve={equityCurve} />
           {/* Pending Overrides V4.6 */}
           {pending.filter(o => o.eligible).length > 0 && (
             <div className="smi-card p-4" data-testid="pending-overrides-section">
